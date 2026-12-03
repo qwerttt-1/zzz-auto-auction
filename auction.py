@@ -1,4 +1,4 @@
-"""绝区零拍卖助手。在拍卖大厅启动，F10 停止。"""
+"""绝区零拍卖助手。可从任意拍卖阶段启动，F10 停止。"""
 import argparse
 import ctypes as ct
 from ctypes import wintypes as wt
@@ -34,9 +34,14 @@ if __name__ == "__main__":
 import numpy as np
 from PIL import Image, ImageGrab
 from scipy.signal import correlate
+from overlay import ProfitOverlay
+from settlement import read_settlement, read_bid_amount
 
 POSITIONS = {
+    "lost": (1116, 219), "won": (1098, 217),
+    "reward": (1240, 542), "reward_ok": (1269, 954),
     "storage": (673, 498), "storage_next": (1458, 1088),
+    "full_attempts": (2080, 1212),
     "hall": (252, 49), "match": (2269, 1354), "success": (1134, 430),
     "ready": (1473, 1036), "continue": (2150, 1308), "final": (976, 60),
     "bid": (2109, 1308), "next": (1235, 1161),
@@ -71,16 +76,15 @@ def find_label(frame, key, wide=False, scores_seen=None):
         return int(box[0]+col+w//2), int(box[1]+row+h//2)
 
 
-def recognize(frame, second_page=False, scores_seen=None):
-    for key, guard in (("match", "hall"), ("ready", "success"), ("bid", "final"),
+def recognize(frame, scores_seen=None):
+    for key, guard in (("reward_ok", "reward"), ("storage_next", "storage"), ("match", "hall"), ("ready", "success"), ("bid", "final"),
                        ("continue", None), ("next", None)):
         point = find_label(frame, key, scores_seen=scores_seen)
         if point and (guard is None or find_label(frame, guard, scores_seen=scores_seen)):
             return key, point
-    if second_page:
-        point = find_label(frame, "next", wide=True, scores_seen=scores_seen)
-        if point:
-            return "next", point
+    point = find_label(frame, "next", wide=True, scores_seen=scores_seen)
+    if point:
+        return "next", point
     return "", None
 
 
@@ -88,84 +92,77 @@ class Auction:
     def __init__(self):
         self.status = "等待拍卖大厅"
         self.scores = {}
-        self.started = False
         self.bid_step = 0
-        self.next_count = 0
-        self.first_result = None
-        self.last_label = ""
+        self.increment = None
+        self.over_limit = False
         self.visible = ""
         self.visible_since = 0
-        self.last_seen = 0
+        self.raise_count = 2
+        self.count_keys_down = set()
+        self.f9_down = False
         self.after = 0
 
-    @staticmethod
-    def result_panel(frame):
-        return np.asarray(frame.crop((540, 355, 2010, 1100)).resize((128, 64)), dtype=np.int16)
+    def bid_permitted(self, rgb):
+        if self.over_limit:
+            self.status = "本局报价已超限，跳过出价"
+            return False
+        price = read_bid_amount(rgb)
+        if price is None or self.increment is None:
+            self.status = "报价或加价额未读清，等待重读"
+            return False
+        if 2 * price > (2 * self.raise_count + 1) * self.increment:
+            self.over_limit = True
+            self.status = f"本局报价 {price:,} 超过单次加价 {self.increment:,} 的 {self.raise_count + 0.5} 倍，跳过出价"
+            log.info("本局放弃出价：报价 %d，单次加价 %d，超过 %.1f 倍", price, self.increment, self.raise_count + 0.5)
+            return False
+        return True
 
-    def decide(self, frame, now):
+    def decide(self, frame, now, rgb=None):
         self.scores.clear()
-        key, point = recognize(frame, self.next_count == 1, self.scores)
-        if self.next_count == 2 and find_label(frame, "storage", scores_seen=self.scores):
-            point = find_label(frame, "storage_next", scores_seen=self.scores)
-            key = "storage_next" if point else ""
-        if key == "next" and self.next_count == 1:
-            panel = self.result_panel(frame)
-            if np.mean(abs(panel-self.first_result) > 18) >= 0.035:
-                key = "next2"
+        key, point = recognize(frame, self.scores)
         if key != self.visible:
             self.visible = key
             self.visible_since = now
         if not key:
-            self.status = "未识别页面"
-            if now - self.last_seen > 0.8:
-                self.last_label = ""
+            self.status = "等待可操作画面"
             return
         if now - self.visible_since < BUTTON_SETTLE or now < self.after:
-            self.status = f"已识别 {key}，等待按钮稳定"
+            self.status = f"等待 {key} 稳定"
             return
-        repeated = key == self.last_label
-        self.last_seen = now
-        self.last_label = key
-        self.status = f"已识别 {key}，等待页面变化"
-        if key == "match":
-            if repeated:
+        if key == "bid":
+            if not find_label(frame, "full_attempts"):
+                self.status = "出价次数已变或不可读，等待结算"
                 return
-            self.started = True
-            self.bid_step = self.next_count = 0
-            action = "匹配"
-        elif not self.started:
-            self.status = f"已识别 {key}，脚本尚未从大厅启动"
-            return
-        elif key == "bid":
-            if self.bid_step >= 3:
-                self.status = "已尝试确认出价，等待结算"
-                return
-            if self.bid_step == 2:
+            action = "加价" if self.bid_step < self.raise_count else "确认出价"
+            if action == "加价":
+                step = read_bid_amount(rgb, increment=True)
+                if step is None or (self.bid_step and step != self.increment):
+                    self.status = "最右加价额不清晰或已变化，等待重读"
+                    return
+                self.increment = step
+            if action == "确认出价":
+                if self.increment is None:
+                    self.increment = read_bid_amount(rgb, increment=True)
+                if not self.bid_permitted(rgb):
+                    return
                 x, y = point
                 label = np.asarray(frame.crop((x-84, y-20, x+84, y+20)))
                 if np.percentile(label, 95) - np.percentile(label, 5) < 120:
-                    self.status = "确认出价按钮灰暗，保留当前报价"
+                    self.status = "确认出价按钮灰暗，等待"
                     return
-            action = "加价" if self.bid_step < 2 else "确认出价"
-            self.bid_step += 1
-        elif key == "storage_next":
-            self.next_count = 3
-            action = "仓库页下一步"
-        elif key in ("next", "next2"):
-            if self.next_count >= 2:
-                return
-            if self.next_count == 0:
-                self.first_result = self.result_panel(frame)
-            elif key != "next2":
-                return
-            self.next_count += 1
-            action = "下一步"
         else:
-            if repeated:
-                return
-            action = "准备" if key == "ready" else "继续"
-        self.after = now + (BID_INTERVAL if action == "加价" else CLICK_INTERVAL)
+            self.increment = None
+            self.over_limit = False
+            self.bid_step = 0
+            action = {"reward_ok": "领取确认", "match": "匹配", "ready": "准备", "continue": "继续",
+                      "next": "下一步", "storage_next": "仓库页下一步"}[key]
+        self.status = f"已识别 {key}"
         return action, POINTS.get(action, point)
+
+    def clicked(self, action, now):
+        if action == "加价":
+            self.bid_step += 1
+        self.after = now + (BID_INTERVAL if action == "加价" else CLICK_INTERVAL)
 
 
 user = ct.WinDLL("user32", use_last_error=True)
@@ -180,6 +177,20 @@ for name, args in {"GetWindowTextW": [wt.HWND, wt.LPWSTR, ct.c_int],
     getattr(user, name).argtypes = args
 
 
+class MouseInput(ct.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("data", wt.DWORD),
+                ("flags", wt.DWORD), ("time", wt.DWORD), ("extra", ct.c_size_t)]
+
+
+class Input(ct.Structure):
+    _fields_ = [("kind", wt.DWORD), ("mouse", MouseInput)]
+
+
+def send_button(flags):
+    event = Input(mouse=MouseInput(flags=flags))
+    return user.SendInput(1, ct.byref(event), ct.sizeof(event)) == 1
+
+
 def game_window():
     hwnd = user.GetForegroundWindow()
     title = ct.create_unicode_buffer(128)
@@ -192,6 +203,47 @@ def game_window():
             return (hwnd, (origin.x, origin.y, origin.x+rect.right, origin.y+rect.bottom)), "已识别前台游戏窗口"
         return None, f"游戏客户区为 {rect.right}×{rect.bottom}，目标为 2560×1440"
     return None, "读取游戏客户区或屏幕坐标失败"
+
+
+class SettlementTracker:
+    def __init__(self):
+        self.pending = False
+        self.recorded = False
+        self.previous = None
+
+    def observe(self, rgb, gray, key, stable, overlay):
+        if key != "next":
+            self.previous = None
+            if stable and key and self.pending:
+                if not self.recorded:
+                    overlay.record(None)
+                    log.warning("已离开结算页，本局金额未读到")
+                self.pending = self.recorded = False
+            return
+        if self.recorded:
+            return
+        won = bool(find_label(gray, "won"))
+        if not won and not find_label(gray, "lost"):
+            return
+        self.pending = True
+        result = read_settlement(rgb, won)
+        if result is not None and result == self.previous:
+            overlay.record(result, won=won)
+            self.recorded = True
+            log.info("本局盲盒价值 %d，获拍者花费 %d，1P 盈亏 %+d", *result)
+        self.previous = result
+
+
+def poll_pause(overlay, auction):
+    state = user.GetAsyncKeyState(0x78)
+    down = bool(state & 0x8000)
+    if not auction.f9_down and (down or state & 1):
+        overlay.paused = not overlay.paused
+        overlay.render()
+        auction.visible = ""
+        log.info("已暂停" if overlay.paused else "已继续")
+    auction.f9_down = down
+    return overlay.paused
 
 
 def request_admin():
@@ -218,21 +270,37 @@ def main():
         return
     user.SetProcessDpiAwarenessContext(ct.c_void_p(-4))
     auction = Auction()
-    log.info("%s，从拍卖大厅开始，按 F10 停止。", "预览模式" if args.preview else "自动点击模式")
+    overlay = ProfitOverlay()
+    tracker = SettlementTracker()
+    log.info("%s，可从任意拍卖阶段进入，按 F10 停止。", "预览模式" if args.preview else "自动点击模式")
     last_window = last_status = None
     reported = 0.0
     while not stopped():
         window, reason = game_window()
+        for key, change in ((0x76, -1), (0x77, 1)):
+            state = user.GetAsyncKeyState(key)
+            if state & 0x8001 and key not in auction.count_keys_down:
+                auction.raise_count = max(0, auction.raise_count + change)
+                overlay.show_raise_count(auction.raise_count)
+            if state & 0x8000:
+                auction.count_keys_down.add(key)
+            else:
+                auction.count_keys_down.discard(key)
+        overlay.update(window)
         now = time.monotonic()
         if reason != last_window:
             log.info("%s %s", reason, window or "")
             last_window = reason
             last_status = None
             auction.visible = ""
-        if window:
+        paused = poll_pause(overlay, auction)
+        if window and not paused:
             hwnd, box = window
-            frame = ImageGrab.grab(bbox=box, all_screens=True).convert("L")
-            decision = auction.decide(frame, time.monotonic())
+            rgb = ImageGrab.grab(bbox=box, all_screens=True)
+            frame = rgb.convert("L")
+            captured = time.monotonic()
+            decision = auction.decide(frame, captured, rgb)
+            tracker.observe(rgb, frame, auction.visible, captured-auction.visible_since >= BUTTON_SETTLE, overlay)
             if auction.status != last_status or now - reported >= 10:
                 log.info("%s；识别分数 %s（阈值 0.84）", auction.status, auction.scores)
                 last_status, reported = auction.status, now
@@ -241,23 +309,51 @@ def main():
                 pos = wt.POINT(box[0]+x, box[1]+y)
                 if stopped():
                     break
+                if poll_pause(overlay, auction):
+                    continue
                 if game_window()[0] != window or user.GetAncestor(user.WindowFromPoint(pos), 2) != hwnd:
-                    log.warning("取消动作 %s：前台窗口、尺寸或点击位置的窗口发生变化，已停止", action)
-                    return
+                    log.warning("跳过 %s：窗口已变化，重新识别", action)
+                    auction.visible = ""
+                    continue
                 log.info("%s %s，屏幕坐标 (%d, %d)", "预览" if args.preview else "尝试点击", action, pos.x, pos.y)
                 if not args.preview:
                     ct.set_last_error(0)
                     if not user.SetCursorPos(pos.x, pos.y):
                         code = ct.get_last_error()
-                        raise OSError(f"SetCursorPos 移动鼠标失败，Windows 错误码 {code}，"
-                                      f"目标 ({pos.x}, {pos.y})")
-                    user.mouse_event(2, 0, 0, 0, 0)
+                        log.warning("移动鼠标失败，错误码 %s，稍后重试", code)
+                        auction.after = time.monotonic() + CLICK_INTERVAL
+                        continue
+                    actual = wt.POINT()
+                    if (not user.GetCursorPos(ct.byref(actual)) or
+                            abs(actual.x-pos.x) > 4 or abs(actual.y-pos.y) > 4 or
+                            game_window()[0] != window):
+                        auction.visible = ""
+                        continue
+                    if action == "确认出价":
+                        latest = ImageGrab.grab(bbox=box, all_screens=True)
+                        latest_gray = latest.convert("L")
+                        if (not find_label(latest_gray, "bid") or not find_label(latest_gray, "final")
+                                or not auction.bid_permitted(latest) or game_window()[0] != window):
+                            continue
+                    if not send_button(2):
+                        log.warning("按下鼠标失败，等待重试 %s", action)
+                        auction.after = time.monotonic() + CLICK_INTERVAL
+                        continue
                     try:
                         time.sleep(0.045)
                     finally:
-                        user.mouse_event(4, 0, 0, 0, 0)
+                        if not send_button(4) and not send_button(4):
+                            raise OSError("释放鼠标失败，已停止")
+                    landed = wt.POINT()
+                    if (user.GetCursorPos(ct.byref(landed)) and
+                            max(abs(landed.x-pos.x), abs(landed.y-pos.y)) > 100):
+                        log.warning("释放位置偏离按钮，重新识别 %s", action)
+                        auction.visible = ""
+                        continue
                     log.info("已发送鼠标按下和释放：%s", action)
+                auction.clicked(action, time.monotonic())
         time.sleep(0.16)
+    overlay.close()
     log.info("F10 停止")
 
 
