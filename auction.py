@@ -42,17 +42,17 @@ POSITIONS = {
     "reward": (1240, 542), "reward_ok": (1269, 954),
     "storage": (673, 498), "storage_next": (1458, 1088),
     "full_attempts": (2080, 1212),
-    "hall": (252, 49), "match": (2269, 1354), "success": (1134, 430),
+    "hall_stats": (1188, 230), "hall": (252, 49), "match": (2269, 1354), "success": (1134, 430),
     "ready": (1473, 1036), "continue": (2150, 1308), "final": (976, 60),
     "bid": (2109, 1308), "next": (1235, 1161),
 }
 TEMPLATES = {k: np.asarray(Image.open(BASE / "templates" / f"{k}.png"), dtype=np.float32)
              for k in POSITIONS}
 POINTS = {"匹配": (2305, 1371), "准备": (1510, 1054), "继续": (2195, 1330),
-          "加价": (2256, 1065), "确认出价": (2195, 1330)}
+          "小加价": (1976, 1065), "大加价": (2256, 1065), "确认出价": (2195, 1330)}
 BUTTON_SETTLE = 1.25
 CLICK_INTERVAL = 1.4
-BID_INTERVAL = 0.4
+BID_INTERVAL = 0.2
 
 
 def find_label(frame, key, wide=False, scores_seen=None):
@@ -80,6 +80,8 @@ def recognize(frame, scores_seen=None):
     for key, guard in (("reward_ok", "reward"), ("storage_next", "storage"), ("match", "hall"), ("ready", "success"), ("bid", "final"),
                        ("continue", None), ("next", None)):
         point = find_label(frame, key, scores_seen=scores_seen)
+        if point and key == "match" and find_label(frame, "hall_stats", scores_seen=scores_seen):
+            return key, point
         if point and (guard is None or find_label(frame, guard, scores_seen=scores_seen)):
             return key, point
     point = find_label(frame, "next", wide=True, scores_seen=scores_seen)
@@ -93,12 +95,12 @@ class Auction:
         self.status = "等待拍卖大厅"
         self.scores = {}
         self.bid_step = 0
-        self.increment = None
         self.over_limit = False
         self.visible = ""
         self.visible_since = 0
-        self.raise_count = 2
-        self.count_keys_down = set()
+        self.counts = (0, 2)
+        self.plan = None
+        self.limit = None
         self.f9_down = False
         self.after = 0
 
@@ -107,13 +109,13 @@ class Auction:
             self.status = "本局报价已超限，跳过出价"
             return False
         price = read_bid_amount(rgb)
-        if price is None or self.increment is None:
+        if price is None or self.limit is None:
             self.status = "报价或加价额未读清，等待重读"
             return False
-        if 2 * price > (2 * self.raise_count + 1) * self.increment:
+        if price > self.limit:
             self.over_limit = True
-            self.status = f"本局报价 {price:,} 超过单次加价 {self.increment:,} 的 {self.raise_count + 0.5} 倍，跳过出价"
-            log.info("本局放弃出价：报价 %d，单次加价 %d，超过 %.1f 倍", price, self.increment, self.raise_count + 0.5)
+            self.status = f"报价 {price:,} 超过本局上限 {self.limit:,}"
+            log.info(self.status)
             return False
         return True
 
@@ -133,16 +135,24 @@ class Auction:
             if not find_label(frame, "full_attempts"):
                 self.status = "出价次数已变或不可读，等待结算"
                 return
-            action = "加价" if self.bid_step < self.raise_count else "确认出价"
-            if action == "加价":
-                step = read_bid_amount(rgb, increment=True)
-                if step is None or (self.bid_step and step != self.increment):
-                    self.status = "最右加价额不清晰或已变化，等待重读"
+            if self.plan is None:
+                small = read_bid_amount(rgb, increment="small")
+                large = read_bid_amount(rgb, increment=True)
+                if small is None or large is None or small >= large:
+                    self.status = "等待识别两档加价额"
                     return
-                self.increment = step
-            if action == "确认出价":
-                if self.increment is None:
-                    self.increment = read_bid_amount(rgb, increment=True)
+                self.plan = self.counts
+                small_count, large_count = self.plan
+                self.limit = small_count * small + large_count * large + (3 * small) // 2
+                log.info("本局小加价 %d × %d，大加价 %d × %d，出价上限 %d",
+                         small, small_count, large, large_count, self.limit)
+            small_count, large_count = self.plan
+            if self.bid_step < large_count:
+                action = "大加价"
+            elif self.bid_step < small_count + large_count:
+                action = "小加价"
+            else:
+                action = "确认出价"
                 if not self.bid_permitted(rgb):
                     return
                 x, y = point
@@ -151,7 +161,7 @@ class Auction:
                     self.status = "确认出价按钮灰暗，等待"
                     return
         else:
-            self.increment = None
+            self.plan = self.limit = None
             self.over_limit = False
             self.bid_step = 0
             action = {"reward_ok": "领取确认", "match": "匹配", "ready": "准备", "continue": "继续",
@@ -160,9 +170,9 @@ class Auction:
         return action, POINTS.get(action, point)
 
     def clicked(self, action, now):
-        if action == "加价":
+        if action in ("小加价", "大加价"):
             self.bid_step += 1
-        self.after = now + (BID_INTERVAL if action == "加价" else CLICK_INTERVAL)
+        self.after = now + (BID_INTERVAL if action in ("小加价", "大加价") else CLICK_INTERVAL)
 
 
 user = ct.WinDLL("user32", use_last_error=True)
@@ -277,16 +287,10 @@ def main():
     reported = 0.0
     while not stopped():
         window, reason = game_window()
-        for key, change in ((0x76, -1), (0x77, 1)):
-            state = user.GetAsyncKeyState(key)
-            if state & 0x8001 and key not in auction.count_keys_down:
-                auction.raise_count = max(0, auction.raise_count + change)
-                overlay.show_raise_count(auction.raise_count)
-            if state & 0x8000:
-                auction.count_keys_down.add(key)
-            else:
-                auction.count_keys_down.discard(key)
         overlay.update(window)
+        if overlay.exit_requested:
+            break
+        auction.counts = tuple(overlay.counts)
         now = time.monotonic()
         if reason != last_window:
             log.info("%s %s", reason, window or "")
@@ -294,7 +298,7 @@ def main():
             last_status = None
             auction.visible = ""
         paused = poll_pause(overlay, auction)
-        if window and not paused:
+        if window and not paused and not user.GetAsyncKeyState(1) & 0x8000:
             hwnd, box = window
             rgb = ImageGrab.grab(bbox=box, all_screens=True)
             frame = rgb.convert("L")
@@ -352,9 +356,9 @@ def main():
                         continue
                     log.info("已发送鼠标按下和释放：%s", action)
                 auction.clicked(action, time.monotonic())
-        time.sleep(0.16)
+        time.sleep(0.03 if auction.visible == "bid" else 0.16)
     overlay.close()
-    log.info("F10 停止")
+    log.info("脚本已退出")
 
 
 if __name__ == "__main__":

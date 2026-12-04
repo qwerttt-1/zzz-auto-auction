@@ -1,4 +1,4 @@
-"""A click-through Windows overlay. The game keeps keyboard focus."""
+"""An interactive Windows overlay. The game keeps keyboard focus."""
 import ctypes as ct
 from ctypes import wintypes as wt
 from collections import deque
@@ -33,9 +33,14 @@ class ProfitOverlay:
         self.next_raise = 0.0
         self.game_active = False
         self.width = 440
-        self.height = 224
-        # LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE
-        self.hwnd = u.CreateWindowExW(0x080800A0, "STATIC", "", 0x80000000,
+        self.height = 289
+        self.counts = [0, 2]
+        self.buttons = {}
+        self.exit_requested = False
+        self.dragged = False
+        self.drag_anchor = None
+        # TOPMOST | LAYERED | TOOLWINDOW | NOACTIVATE
+        self.hwnd = u.CreateWindowExW(0x08080088, "STATIC", "", 0x80000000,
                                       0, 0, self.width, self.height, None, None, None, None)
         if not self.hwnd:
             raise ct.WinError(ct.get_last_error())
@@ -46,6 +51,7 @@ class ProfitOverlay:
         if not controls.SetWindowSubclass(self.hwnd, self.paint_callback, 1, 0):
             self.close()
             raise RuntimeError("设置悬浮窗文字颜色失败")
+        self.label_hit_test = SubclassProc(self.pass_label_mouse)
         self.header = self.field(12, 9, 178, 27)
         self.total_field = self.field(190, 9, 238, 27)
         columns = [(12, 48), (66, 99), (176, 140), (324, 102)]
@@ -53,21 +59,68 @@ class ProfitOverlay:
             self.field(x, 42, width, 22, title, right=x!=12)
         self.cells = [[self.field(x, 68+24*row, width, 23, right=x!=12)
                        for x, width in columns] for row in range(5)]
-        self.footer = self.field(12, 194, self.width-24, 24)
-        self.show_raise_count(2)
+        self.count_fields = []
+        for index, name in enumerate(("小加价", "大加价")):
+            x = 12 + index * 165
+            self.field(x, 198, 56, 24, name)
+            self.button(x+57, "−", (index, -1))
+            self.count_fields.append(self.field(x+87, 198, 32, 24, str(self.counts[index]), right=True))
+            self.button(x+122, "+", (index, 1))
+        self.button(360, "退出", "exit", 64)
+        self.field(12, 235, 415, 24, "拖动顶部移动   ·   F9 暂停 / 继续   ·   F10 退出")
+        self.field(12, 259, 415, 24, "请勿遮挡关键信息/按钮")
         self.render()
         self.update(None)
 
-    def show_raise_count(self, count):
-        u.SetWindowTextW(self.footer, f"加价 {count} 次   F7 减 / F8 加    F9 暂停/继续    F10 退出")
+    def button(self, x, title, command, width=29):
+        hwnd = u.CreateWindowExW(0, "BUTTON", title, 0x50000000, x, 192, width, 32,
+                                 self.hwnd, None, None, None)
+        u.SendMessageW(hwnd, 0x30, self.font, 1)
+        self.buttons[hwnd] = command
 
     def field(self, x, y, width, height, text="", right=False):
         hwnd = u.CreateWindowExW(0, "STATIC", text, 0x50000000 | (2 if right else 0),
                                  x, y, width, height, self.hwnd, None, None, None)
         u.SendMessageW(hwnd, 0x30, self.font, 1)
+        controls.SetWindowSubclass(hwnd, self.label_hit_test, 2, 0)
         return hwnd
 
+    def pass_label_mouse(self, hwnd, message, wparam, lparam, subclass_id, ref_data):
+        if message == 0x84:  # Let the panel receive mouse input over text.
+            return -1  # HTTRANSPARENT
+        return controls.DefSubclassProc(hwnd, message, wparam, lparam)
+
     def paint_field(self, hwnd, message, wparam, lparam, subclass_id, ref_data):
+        if message == 0x111 and lparam in self.buttons and wparam >> 16 == 0:
+            command = self.buttons[lparam]
+            if command == "exit":
+                self.exit_requested = True
+            else:
+                index, delta = command
+                self.counts[index] = max(0, self.counts[index]+delta)
+                u.SetWindowTextW(self.count_fields[index], str(self.counts[index]))
+            return 0
+        if message == 0x84:
+            return 1  # HTCLIENT, including the background of the STATIC window
+        if message == 0x201:  # WM_LBUTTONDOWN on the panel, not on a button
+            self.drag_anchor = (ct.c_short(lparam).value, ct.c_short(lparam >> 16).value)
+            u.SetCapture(hwnd)
+            return 0
+        if message == 0x200 and self.drag_anchor is not None:
+            rect = wt.RECT()
+            u.GetWindowRect(hwnd, ct.byref(rect))
+            x = rect.left + ct.c_short(lparam).value - self.drag_anchor[0]
+            y = rect.top + ct.c_short(lparam >> 16).value - self.drag_anchor[1]
+            self.dragged = True
+            self.position = (x, y)
+            u.SetWindowPos(hwnd, None, x, y, 0, 0, 0x15)  # NOSIZE | NOZORDER | NOACTIVATE
+            return 0
+        if message == 0x202 and self.drag_anchor is not None:
+            self.drag_anchor = None
+            u.ReleaseCapture()
+            return 0
+        if message == 0x215:  # WM_CAPTURECHANGED
+            self.drag_anchor = None
         brush = controls.DefSubclassProc(hwnd, message, wparam, lparam)
         if message == 0x0138 and lparam in self.colors:  # WM_CTLCOLORSTATIC
             g.SetTextColor(wparam, self.colors[lparam])
@@ -114,7 +167,7 @@ class ProfitOverlay:
         if changed:
             self.game_active = bool(window)
             self.render()
-        pos = (window[1][0]+45, window[1][1]+330) if window else self.position or (45, 330)
+        pos = (window[1][0]+45, window[1][1]+330) if window and not self.dragged else self.position or (45, 330)
         now = time.monotonic()
         if changed or pos != self.position or now >= self.next_raise:
             if not u.SetWindowPos(self.hwnd, -1, *pos, self.width, self.height, 0x50):

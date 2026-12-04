@@ -20,10 +20,31 @@ def read_bid_amount(image, increment=False):
     if image is None:
         return None
     box = (2132, 1017, 2384, 1077) if increment else (1690, 898, 2315, 959)
+    if increment == "small":
+        box = (1850, 1017, 2102, 1077)
     rgb = np.asarray(image.crop(box).convert("RGB"), dtype=np.int16)
     red, green, blue = rgb.transpose(2, 0, 1)
     mask = rgb.min(axis=2) > 185 if increment else (red > 185) & (green > 120) & (red-blue > 110)
     parts = find_objects(label(mask, np.ones((3, 3)))[0])
+    if increment == "small":
+        separated = []
+        for y, x in parts:
+            glyph = mask[y, x]
+            h, w = glyph.shape
+            if w <= h:
+                separated.append((y, x))
+                continue
+            count = round(w / (0.76*h))
+            edges = [0]
+            for i in range(1, count):
+                center = round(w*i/count)
+                cut = center-2 + int(np.argmin(glyph[:, center-2:center+3].sum(axis=0)))
+                if glyph[:, cut].sum() > 3:
+                    return None
+                edges.append(cut)
+            for start, end in zip(edges, edges[1:]+[w]):
+                separated.append((y, slice(x.start+start, x.start+end)))
+        parts = separated
     symbols = []
     for y, x in sorted(parts, key=lambda part: part[1].start):
         if x.start == 0 or x.stop == mask.shape[1] or y.start == 0 or y.stop == mask.shape[0]:
