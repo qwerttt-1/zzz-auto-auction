@@ -27,13 +27,14 @@ g.SetTextColor.argtypes = [wt.HDC, wt.COLORREF]
 class ProfitOverlay:
     def __init__(self):
         self.recent = deque(maxlen=5)
-        self.total = self.rounds = self.missing = 0
+        self.rounds = 0
+        self.start_balance = self.balance = None
         self.paused = False
         self.position = None
         self.next_raise = 0.0
         self.game_active = False
         self.width = 440
-        self.height = 289
+        self.height = 317
         self.counts = [0, 2]
         self.buttons = {}
         self.exit_requested = False
@@ -53,27 +54,28 @@ class ProfitOverlay:
             raise RuntimeError("设置悬浮窗文字颜色失败")
         self.label_hit_test = SubclassProc(self.pass_label_mouse)
         self.header = self.field(12, 9, 178, 27)
+        self.start_field = self.field(12, 37, 415, 24)
         self.total_field = self.field(190, 9, 238, 27)
         columns = [(12, 48), (66, 99), (176, 140), (324, 102)]
         for (x, width), title in zip(columns, ["局", "盲盒价值", "获拍者花费", "我的盈亏"]):
-            self.field(x, 42, width, 22, title, right=x!=12)
-        self.cells = [[self.field(x, 68+24*row, width, 23, right=x!=12)
+            self.field(x, 70, width, 22, title, right=x!=12)
+        self.cells = [[self.field(x, 96+24*row, width, 23, right=x!=12)
                        for x, width in columns] for row in range(5)]
         self.count_fields = []
         for index, name in enumerate(("小加价", "大加价")):
             x = 12 + index * 165
-            self.field(x, 198, 56, 24, name)
+            self.field(x, 226, 56, 24, name)
             self.button(x+57, "−", (index, -1))
-            self.count_fields.append(self.field(x+87, 198, 32, 24, str(self.counts[index]), right=True))
+            self.count_fields.append(self.field(x+87, 226, 32, 24, str(self.counts[index]), right=True))
             self.button(x+122, "+", (index, 1))
         self.button(360, "退出", "exit", 64)
-        self.field(12, 235, 415, 24, "拖动顶部移动   ·   F9 暂停 / 继续   ·   F10 退出")
-        self.field(12, 259, 415, 24, "请勿遮挡关键信息/按钮")
+        self.field(12, 263, 415, 24, "拖动顶部移动   ·   F9 暂停 / 继续   ·   F10 退出")
+        self.field(12, 287, 415, 24, "请勿遮挡关键信息/按钮")
         self.render()
         self.update(None)
 
     def button(self, x, title, command, width=29):
-        hwnd = u.CreateWindowExW(0, "BUTTON", title, 0x50000000, x, 192, width, 32,
+        hwnd = u.CreateWindowExW(0, "BUTTON", title, 0x50000000, x, 220, width, 32,
                                  self.hwnd, None, None, None)
         u.SendMessageW(hwnd, 0x30, self.font, 1)
         self.buttons[hwnd] = command
@@ -135,31 +137,36 @@ class ProfitOverlay:
 
     def render(self):
         status = "已暂停" if self.paused else ("运行中" if self.game_active else "等待游戏")
-        qualifier = f"（缺 {self.missing} 局）" if self.missing else ""
+        total = self.balance - self.start_balance if self.start_balance is not None else None
+        start = f"{self.start_balance:,}" if self.start_balance is not None else "等待读数"
+        u.SetWindowTextW(self.start_field, f"起始金额    {start}")
         u.SetWindowTextW(self.header, f"{status}     本次总盈亏")
-        self.profit_color(self.total_field, self.total)
-        u.SetWindowTextW(self.total_field, f"{self.total:+,}{qualifier}")
+        self.profit_color(self.total_field, total)
+        u.SetWindowTextW(self.total_field, f"{total:+,}" if total is not None else "—")
         for index, cells in enumerate(self.cells):
             profit = None
             values = ["", "", "", ""]
             if index < len(self.recent):
-                number, result, won = self.recent[-1-index]
-                values = [str(number), "—", "—", "未读到"]
-                if result is not None:
-                    value, cost, profit = result
-                    winner = "（我）" if won else ""
-                    values = [str(number), f"{value:,}", f"{winner}{cost:,}", f"{profit:+,}"]
+                number, details, profit = self.recent[-1-index]
+                values = [str(number), "—", "—", f"{profit:+,}" if profit is not None else "—"]
+                if details:
+                    (value, cost), won = details
+                    values[1:3] = [f"{value:,}", ("（我）" if won else "") + f"{cost:,}"]
             self.profit_color(cells[-1], profit)
             for hwnd, value in zip(cells, values):
                 u.SetWindowTextW(hwnd, value)
 
-    def record(self, result, won=None):
+    def set_start(self, amount):
+        self.start_balance = self.balance = amount
+        self.render()
+
+    def record_balance(self, amount, details):
+        profit = amount - self.balance if self.balance is not None else None
+        if self.start_balance is None:
+            self.start_balance = amount
         self.rounds += 1
-        if result is None:
-            self.missing += 1
-        else:
-            self.total += result[2]
-        self.recent.append((self.rounds, result, won))
+        self.balance = amount
+        self.recent.append((self.rounds, details, profit))
         self.render()
 
     def update(self, window):

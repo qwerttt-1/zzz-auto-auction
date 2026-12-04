@@ -5,12 +5,14 @@ from ctypes import wintypes as wt
 from pathlib import Path
 import time
 import logging
+import os
 import subprocess
 from logging.handlers import RotatingFileHandler
 import sys
 
 BASE = Path(__file__).resolve().parent
-LOG_PATH = BASE / "拍卖运行.log"
+APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else BASE
+LOG_PATH = APP_DIR / "拍卖运行.log"
 log = logging.getLogger("auction")
 
 
@@ -35,10 +37,10 @@ import numpy as np
 from PIL import Image, ImageGrab
 from scipy.signal import correlate
 from overlay import ProfitOverlay
-from settlement import read_settlement, read_bid_amount
+from settlement import read_settlement, read_bid_amount, read_balance
 
 POSITIONS = {
-    "lost": (1116, 219), "won": (1098, 217),
+    "balance_coin": (2284, 46), "lost": (1116, 219), "won": (1098, 217),
     "reward": (1240, 542), "reward_ok": (1269, 954),
     "storage": (673, 498), "storage_next": (1458, 1088),
     "full_attempts": (2080, 1212),
@@ -217,32 +219,40 @@ def game_window():
 
 class SettlementTracker:
     def __init__(self):
-        self.pending = False
-        self.recorded = False
-        self.previous = None
+        self.in_round = False
+        self.balance_sample = None
+        self.details_sample = None
+        self.details = None
 
-    def observe(self, rgb, gray, key, stable, overlay):
-        if key != "next":
-            self.previous = None
-            if stable and key and self.pending:
-                if not self.recorded:
-                    overlay.record(None)
-                    log.warning("已离开结算页，本局金额未读到")
-                self.pending = self.recorded = False
-            return
-        if self.recorded:
-            return
-        won = bool(find_label(gray, "won"))
-        if not won and not find_label(gray, "lost"):
-            return
-        self.pending = True
-        result = read_settlement(rgb, won)
-        if result is not None and result == self.previous:
-            overlay.record(result, won=won)
-            self.recorded = True
-            log.info("本局盲盒价值 %d，获拍者花费 %d，1P 盈亏 %+d", *result)
-        self.previous = result
-
+    def observe(self, gray, rgb, key, stable, overlay):
+        if key in ("ready", "continue", "bid", "next", "storage_next", "reward_ok") and stable:
+            self.in_round = True
+        if key == "next" and self.details is None:
+            won = bool(find_label(gray, "won"))
+            if won or find_label(gray, "lost"):
+                details = read_settlement(rgb, won)
+                sample = (details, won) if details is not None else None
+                if sample and sample == self.details_sample:
+                    self.details = sample
+                self.details_sample = sample
+        else:
+            self.details_sample = None
+        if overlay.start_balance is not None and not (key == "match" and self.in_round):
+            self.balance_sample = None
+            return True
+        coin = find_label(gray, "balance_coin")
+        amount = read_balance(gray, coin) if coin else None
+        confirmed = stable and amount is not None and self.balance_sample == (key, amount)
+        self.balance_sample = (key, amount) if amount is not None else None
+        if confirmed:
+            if key == "match" and self.in_round:
+                overlay.record_balance(amount, self.details)
+                self.in_round = False
+                self.details = self.details_sample = None
+            elif overlay.start_balance is None:
+                overlay.set_start(amount)
+            log.info("右上角货币 %d，起始金额 %d", amount, overlay.start_balance)
+        return confirmed or key != "match"
 
 def poll_pause(overlay, auction):
     state = user.GetAsyncKeyState(0x78)
@@ -261,8 +271,10 @@ def request_admin():
     launch = ct.windll.shell32.ShellExecuteW
     launch.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ct.c_int]
     launch.restype = ct.c_void_p
-    result = launch(None, "runas", sys.executable,
-                    subprocess.list2cmdline([str(Path(__file__).resolve())]), str(BASE), 1)
+    args = sys.argv[1:] if getattr(sys, "frozen", False) else [str(Path(__file__).resolve()), *sys.argv[1:]]
+    if getattr(sys, "frozen", False):
+        os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    result = launch(None, "runas", sys.executable, subprocess.list2cmdline(args), str(APP_DIR), 1)
     if (result or 0) <= 32:
         raise RuntimeError(f"管理员启动未完成（ShellExecuteW={result}），可右键启动拍卖.cmd 选择以管理员身份运行")
 
@@ -304,7 +316,9 @@ def main():
             frame = rgb.convert("L")
             captured = time.monotonic()
             decision = auction.decide(frame, captured, rgb)
-            tracker.observe(rgb, frame, auction.visible, captured-auction.visible_since >= BUTTON_SETTLE, overlay)
+            if not tracker.observe(frame, rgb, auction.visible, captured-auction.visible_since >= BUTTON_SETTLE, overlay):
+                decision = None
+                auction.status = "等待确认右上角货币金额"
             if auction.status != last_status or now - reported >= 10:
                 log.info("%s；识别分数 %s（阈值 0.84）", auction.status, auction.scores)
                 last_status, reported = auction.status, now

@@ -120,7 +120,28 @@ def read_settlement(image, won):
         return None
     value = read_number(image, (575, 647, 805, 685))
     cost = read_number(image, (863, 647, 1093, 685))
-    profit_box = (695, 777, 970, 818) if won else (564, 1015, 744, 1053)
-    profit = read_number(image, profit_box, signed=True)
-    if None not in (value, cost, profit):
-        return value, cost, profit
+    if value is not None and cost is not None:
+        return value, cost
+
+
+BALANCE_DIGITS = np.asarray(Image.open(Path(__file__).parent / "templates/balance_digits.png"))
+BALANCE_MASKS = np.stack(np.hsplit(BALANCE_DIGITS > 140, 10))
+
+
+def read_balance(gray, coin):
+    # 八个等宽数字与货币图标相对固定，前导零使用灰色。
+    left, top = coin[0] - 205, coin[1] - 10
+    digits = []
+    for i in range(8):
+        x = left + round(i * 19.2)
+        patch = np.asarray(gray.crop((x, top, x + 19, top + 25)))
+        peak = np.percentile(patch, 90)
+        if peak < 55:
+            return None
+        mask = patch > max(40, peak * 0.55)
+        errors = np.mean(mask != BALANCE_MASKS, axis=(1, 2))
+        best, second = errors.argsort()[:2]
+        if errors[best] > 0.16 or errors[second] - errors[best] < 0.035:
+            return None
+        digits.append(str(best))
+    return int("".join(digits))
