@@ -40,6 +40,7 @@ from overlay import ProfitOverlay
 from settlement import read_settlement, read_bid_amount, read_balance
 
 POSITIONS = {
+    "bid_too_low": (987, 677),
     "room_mismatch": (1046, 678), "room_ok": (1268, 816),
     "balance_coin": (2284, 46), "lost": (1116, 219), "won": (1098, 217),
     "reward": (1240, 542), "reward_ok": (1269, 954),
@@ -83,6 +84,8 @@ def recognize(frame, scores_seen=None):
     for key, guard in (("room_ok", "room_mismatch"), ("reward_ok", "reward"), ("storage_next", "storage"), ("match", "hall"), ("ready", "success"), ("bid", "final"),
                        ("continue", None), ("next", None)):
         point = find_label(frame, key, scores_seen=scores_seen)
+        if point and key == "room_ok" and find_label(frame, "bid_too_low", scores_seen=scores_seen):
+            return "bid_too_low", point
         if point and key == "match" and find_label(frame, "hall_stats", scores_seen=scores_seen):
             return key, point
         if point and (guard is None or find_label(frame, guard, scores_seen=scores_seen)):
@@ -163,6 +166,8 @@ class Auction:
                 if np.percentile(label, 95) - np.percentile(label, 5) < 120:
                     self.status = "确认出价按钮灰暗，等待"
                     return
+        elif key == "bid_too_low":
+            action = "出价过低确定"
         else:
             self.plan = self.limit = None
             self.over_limit = False
