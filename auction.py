@@ -224,19 +224,39 @@ class SettlementTracker:
         self.details_sample = None
         self.details = None
 
-    def observe(self, gray, rgb, key, stable, overlay):
-        if key in ("ready", "continue", "bid", "next", "storage_next", "reward_ok") and stable:
-            self.in_round = True
-        if key == "next" and self.details is None:
-            won = bool(find_label(gray, "won"))
-            if won or find_label(gray, "lost"):
-                details = read_settlement(rgb, won)
-                sample = (details, won) if details is not None else None
-                if sample and sample == self.details_sample:
-                    self.details = sample
-                self.details_sample = sample
-        else:
+        self.panel = None
+        self.skip_clicked_at = None
+        self.sample_since = 0.0
+
+    def observe(self, gray, rgb, key, stable, overlay, now):
+        panel = None
+        if key == "next":
+            if find_label(gray, "won"):
+                panel = "won"
+            elif find_label(gray, "lost"):
+                panel = "lost"
+        if panel != self.panel:
+            self.panel = panel
             self.details_sample = None
+        if panel:
+            self.in_round = True
+            if self.skip_clicked_at is None:
+                return True
+            elapsed = now - self.skip_clicked_at
+            if self.details is None and elapsed < 10:
+                if elapsed < 0.4:
+                    return False
+                won = panel == "won"
+                details = read_settlement(rgb, won)
+                if details != self.details_sample:
+                    self.details_sample = details
+                    self.sample_since = now
+                if details is None or now - self.sample_since < 0.8:
+                    return False
+                self.details = (details, won)
+                log.info("稳定结算页：盲盒价值 %d，获拍者花费 %d", *details)
+        elif key == "next" and self.skip_clicked_at is not None and self.details is None:
+            return now - self.skip_clicked_at >= 10
         if overlay.start_balance is not None and not (key == "match" and self.in_round):
             self.balance_sample = None
             return True
@@ -248,6 +268,7 @@ class SettlementTracker:
             if key == "match" and self.in_round:
                 overlay.record_balance(amount, self.details)
                 self.in_round = False
+                self.skip_clicked_at = None
                 self.details = self.details_sample = None
             elif overlay.start_balance is None:
                 overlay.set_start(amount)
@@ -316,9 +337,9 @@ def main():
             frame = rgb.convert("L")
             captured = time.monotonic()
             decision = auction.decide(frame, captured, rgb)
-            if not tracker.observe(frame, rgb, auction.visible, captured-auction.visible_since >= BUTTON_SETTLE, overlay):
+            if not tracker.observe(frame, rgb, auction.visible, captured-auction.visible_since >= BUTTON_SETTLE, overlay, captured):
                 decision = None
-                auction.status = "等待确认右上角货币金额"
+                auction.status = "等待结算数字稳定" if tracker.panel else "等待确认右上角货币金额"
             if auction.status != last_status or now - reported >= 10:
                 log.info("%s；识别分数 %s（阈值 0.84）", auction.status, auction.scores)
                 last_status, reported = auction.status, now
@@ -369,6 +390,9 @@ def main():
                         auction.visible = ""
                         continue
                     log.info("已发送鼠标按下和释放：%s", action)
+                    if action == "下一步" and tracker.panel and tracker.skip_clicked_at is None:
+                        tracker.skip_clicked_at = time.monotonic()
+                        log.info("已点击结算页第一次下一步，开始等待跳过动画后的读数")
                 auction.clicked(action, time.monotonic())
         time.sleep(0.03 if auction.visible == "bid" else 0.16)
     overlay.close()

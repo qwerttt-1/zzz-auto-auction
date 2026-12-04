@@ -121,7 +121,9 @@ def read_settlement(image, won):
     value = read_number(image, (575, 647, 805, 685))
     cost = read_number(image, (863, 647, 1093, 685))
     if value is not None and cost is not None:
-        return value, cost
+        winner_profit = read_number(image, (695, 777, 970, 818), signed=True)
+        if winner_profit == value - cost:
+            return value, cost
 
 
 BALANCE_DIGITS = np.asarray(Image.open(Path(__file__).parent / "templates/balance_digits.png"))
