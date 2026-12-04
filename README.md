@@ -4,12 +4,18 @@
 
 悬浮窗显示起始金额、最近五局和本次运行的总盈亏。脚本读取右上角货币余额，每局返回大厅时按余额差额更新统计。F9 暂停或继续，F10 退出。
 
-## Windows 单文件 EXE
+## 下载与运行
 
-从 [GitHub Releases](https://github.com/qwerttt-1/zzz-auto-auction/releases/latest) 下载 Windows x64 EXE，放到可写目录后双击运行。程序内含 Python、依赖和识别模板。自动点击模式会请求管理员权限，运行日志保存在 EXE 旁边。
+从 [最新 GitHub Release](https://github.com/qwerttt-1/zzz-auto-auction/releases/latest) 的 **Assets** 下载 `zzz-auto-auction-win-x64.exe`，放到可写目录后双击运行。无需另外安装 Python 或解压。自动点击模式会请求管理员权限，运行日志保存在 EXE 旁边。
 
-## Windows 便携版
+适用环境：Windows 10/11 x64、简体中文游戏窗口，游戏客户区约为 2560×1440。
 
-将整个便携 ZIP 解压到可写目录，双击「启动拍卖.cmd」。启动器使用同目录 runtime 内的 Python 与依赖，自动点击模式会请求管理员权限。适用于 Windows 10/11 x64、简体中文游戏窗口及约 2560×1440 客户区。日志保存在启动器旁边。
+## 开发者：自行构建
 
-源码用户可用安装了 NumPy、SciPy 和 Pillow 的 Windows x64 CPython 3.13 运行 `python build_portable.py`，在 dist 目录生成便携 ZIP。
+如需自行生成便携 ZIP，在 Windows x64 上使用已安装 NumPy、SciPy 和 Pillow 的 CPython 3.13，在仓库根目录运行：
+
+```sh
+python build_portable.py
+```
+
+生成的 ZIP 位于 `dist/`。完整解压到可写目录后，双击「启动拍卖.cmd」运行。
