@@ -40,6 +40,7 @@ from overlay import ProfitOverlay
 from settlement import read_settlement, read_bid_amount, read_balance
 
 POSITIONS = {
+    "room_mismatch": (1046, 678), "room_ok": (1268, 816),
     "balance_coin": (2284, 46), "lost": (1116, 219), "won": (1098, 217),
     "reward": (1240, 542), "reward_ok": (1269, 954),
     "storage": (673, 498), "storage_next": (1458, 1088),
@@ -79,7 +80,7 @@ def find_label(frame, key, wide=False, scores_seen=None):
 
 
 def recognize(frame, scores_seen=None):
-    for key, guard in (("reward_ok", "reward"), ("storage_next", "storage"), ("match", "hall"), ("ready", "success"), ("bid", "final"),
+    for key, guard in (("room_ok", "room_mismatch"), ("reward_ok", "reward"), ("storage_next", "storage"), ("match", "hall"), ("ready", "success"), ("bid", "final"),
                        ("continue", None), ("next", None)):
         point = find_label(frame, key, scores_seen=scores_seen)
         if point and key == "match" and find_label(frame, "hall_stats", scores_seen=scores_seen):
@@ -166,7 +167,7 @@ class Auction:
             self.plan = self.limit = None
             self.over_limit = False
             self.bid_step = 0
-            action = {"reward_ok": "领取确认", "match": "匹配", "ready": "准备", "continue": "继续",
+            action = {"room_ok": "房间异常确定", "reward_ok": "领取确认", "match": "匹配", "ready": "准备", "continue": "继续",
                       "next": "下一步", "storage_next": "仓库页下一步"}[key]
         self.status = f"已识别 {key}"
         return action, POINTS.get(action, point)
